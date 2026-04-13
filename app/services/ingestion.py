@@ -1,91 +1,153 @@
-import os
+import asyncio
 import tempfile
-import uuid
+import os
+from typing import Optional
+
 import httpx
-from llama_parse import LlamaParse
 from langchain_text_splitters import RecursiveCharacterTextSplitter
-from fastembed import TextEmbedding
-from qdrant_client.http import models
+from qdrant_client import QdrantClient
+from qdrant_client.models import PointStruct
+from sentence_transformers import SentenceTransformer
 
 from app.core.config import settings
-from app.services.qdrant_service import vector_db
-from app.services.storage import storage_client
+from app.services.qdrant_service import VectorDBClient
+from app.services.storage import R2StorageClient
+
 
 class IngestionPipeline:
+
     def __init__(self):
-        # 1. Initialize the exact open-source embedding model from your Master Doc
-        # FastEmbed runs this locally, saving you thousands in API costs
-        self.embedding_model = TextEmbedding(model_name="BAAI/bge-large-en-v1.5")
-        
-        # 2. Initialize the AI PDF Parser
-        self.parser = LlamaParse(
-            api_key=settings.LLAMA_CLOUD_API_KEY,
-            result_type="markdown",
-            verbose=True
-        )
-        
-        # 3. Setup the Chunker (400-600 tokens as specified in your Master Doc)
+        self.storage = R2StorageClient()
+        self.vector_db = VectorDBClient()
+
         self.text_splitter = RecursiveCharacterTextSplitter(
             chunk_size=500,
             chunk_overlap=50,
+            separators=["\n\n", "\n", ". ", " ", ""],
         )
 
-    async def process_pdf(self, r2_object_key: str, collection_name: str = "study_material"):
-        """Downloads a PDF from R2, parses it, chunks it, embeds it, and stores it in Qdrant."""
-        print(f"\n🚀 Starting AI Pipeline for: {r2_object_key}")
-        
-        # Step 1: Generate secure download link from Cloudflare R2
-        download_url = storage_client.get_pdf_download_url(r2_object_key)
-        
-        # Download the file to a secure temporary location
-        with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as temp_pdf:
-            async with httpx.AsyncClient() as client:
-                response = await client.get(download_url)
-                temp_pdf.write(response.content)
-            temp_path = temp_pdf.name
+        print("Loading BGE embedding model...")
+        self.embedding_model = SentenceTransformer(
+            "BAAI/bge-large-en-v1.5",
+            device="cpu",
+        )
+        print("Embedding model ready")
 
+    async def process_pdf(
+        self,
+        r2_object_key: str,
+        collection_name: str = "study_material",
+        metadata: Optional[dict] = None,
+    ) -> dict:
+        metadata = metadata or {}
+
+        # Step 1: Get presigned download URL from R2
+        presigned_url = self.storage.get_pdf_download_url(r2_object_key)
+
+        # Step 2: Download PDF to a temp file
+        tmp_path = None
         try:
-            # Step 2: Parse PDF to clean Markdown using LlamaParse
-            print("🧠 Parsing PDF with LlamaParse (extracting text & tables)...")
-            documents = await self.parser.aload_data(temp_path)
-            full_text = "\n".join([doc.text for doc in documents])
+            with tempfile.NamedTemporaryFile(
+                suffix=".pdf",
+                delete=False
+            ) as tmp:
+                tmp_path = tmp.name
 
-            # Step 3: Chunk the Text
-            print("✂️ Splitting text into 500-token chunks...")
+            async with httpx.AsyncClient(timeout=120.0) as client:
+                response = await client.get(presigned_url)
+                response.raise_for_status()
+                with open(tmp_path, "wb") as f:
+                    f.write(response.content)
+
+            print(f"PDF downloaded to temp file: {tmp_path}")
+
+            # Step 3: Parse PDF with LlamaParse
+            parser = LlamaParse(
+                api_key=settings.LLAMA_PARSE_API_KEY,
+                result_type="markdown",
+                verbose=False,
+            )
+
+            print("Sending to LlamaParse...")
+            documents = await parser.aload_data(tmp_path)
+
+            if not documents:
+                return {
+                    "chunks_created": 0,
+                    "vectors_stored": 0,
+                    "error": "LlamaParse returned no content",
+                }
+
+            full_text = "\n\n".join(doc.text for doc in documents)
+            print(f"LlamaParse extracted {len(full_text)} characters")
+
+            # Step 4: Split into chunks
             chunks = self.text_splitter.split_text(full_text)
-            
-            # Step 4: Generate BGE Embeddings
-            print(f"⚡ Generating BGE vectors for {len(chunks)} chunks...")
-            # FastEmbed generates a generator, we convert it to a list
-            embeddings = list(self.embedding_model.embed(chunks))
+            print(f"Created {len(chunks)} chunks")
 
-            # Step 5: Upload to Qdrant Vector Database
-            print("💾 Uploading vectors to Qdrant...")
+            if not chunks:
+                return {
+                    "chunks_created": 0,
+                    "vectors_stored": 0,
+                    "error": "No chunks generated from text",
+                }
+
+            # Step 5: Generate embeddings
+            print("Generating embeddings...")
+            vectors = self.embedding_model.encode(
+                chunks,
+                normalize_embeddings=True,
+                batch_size=16,
+                show_progress_bar=True,
+            )
+            print(f"Generated {len(vectors)} embedding vectors")
+
+            # Step 6: Build Qdrant PointStructs
             points = []
-            for i, (chunk, embedding) in enumerate(zip(chunks, embeddings)):
+            for i, (chunk, vector) in enumerate(zip(chunks, vectors)):
                 points.append(
-                    models.PointStruct(
-                        id=str(uuid.uuid4()),
-                        vector=embedding.tolist(),
+                    PointStruct(
+                        id=i,
+                        vector=vector.tolist(),
                         payload={
                             "text": chunk,
-                            "source_file": r2_object_key,
-                            "chunk_index": i
-                        }
+                            "source": r2_object_key,
+                            "chunk_index": i,
+                            "subject": metadata.get("subject", "General"),
+                            "material_type": metadata.get(
+                                "material_type", "ncert"
+                            ),
+                            "collection": collection_name,
+                        },
                     )
                 )
-            
-            # Push the data to the cloud
-            await vector_db.client.upsert(
-                collection_name=collection_name,
-                points=points
+
+            # Step 7: Upsert to Qdrant in batches of 50
+            qdrant_client = QdrantClient(
+                url=settings.QDRANT_URL,
+                api_key=settings.QDRANT_API_KEY or None,
             )
-            print(f"✅ Pipeline complete! {len(chunks)} chunks permanently stored in Qdrant memory.")
-            return len(chunks)
+
+            batch_size = 50
+            stored = 0
+            for start in range(0, len(points), batch_size):
+                batch = points[start : start + batch_size]
+                qdrant_client.upsert(
+                    collection_name=collection_name,
+                    points=batch,
+                )
+                stored += len(batch)
+                print(f"Upserted batch {start // batch_size + 1} — {stored} vectors stored so far")
+
+            print(f"Pipeline complete: {len(chunks)} chunks, {stored} vectors")
+            return {
+                "chunks_created": len(chunks),
+                "vectors_stored": stored,
+                "source": r2_object_key,
+                "collection": collection_name,
+            }
 
         finally:
-            # Always clean up the temporary file so your server hard drive doesn't fill up
-            os.remove(temp_path)
-
-# Create a singleton instance to use anywhere in your app
-ingestion_pipeline = IngestionPipeline()
+            if tmp_path and os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+                print("Temp file cleaned up")

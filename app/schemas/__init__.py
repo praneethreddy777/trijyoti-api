@@ -10,3 +10,10 @@ from app.schemas.user import (
     AuthResponse,
     MessageResponse,
 )
+from app.schemas.ingestion import (
+    IngestionJobResponse,
+    StudyMaterialResponse,
+    StudyMaterialDetailResponse,
+    UploadMaterialResponse,
+    ProcessMaterialResponse,
+)

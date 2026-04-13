@@ -1,6 +1,17 @@
+from pathlib import Path
+from uuid import uuid4
+
 import boto3
 from botocore.config import Config
+
 from app.core.config import settings
+
+
+def build_storage_key(file_name: str, folder: str = "ncerts") -> str:
+    """Create a unique object key so repeated filenames do not overwrite."""
+    clean_name = Path(file_name).name.replace(" ", "_")
+    return f"{folder.rstrip('/')}/{uuid4().hex}_{clean_name}"
+
 
 class R2StorageClient:
     def __init__(self):
@@ -15,9 +26,14 @@ class R2StorageClient:
         )
         self.bucket_name = settings.R2_BUCKET_NAME
 
-    def upload_pdf(self, file_bytes: bytes, file_name: str) -> str:
+    def upload_pdf(
+        self,
+        file_bytes: bytes,
+        file_name: str,
+        folder: str = "ncerts",
+    ) -> str:
         """Uploads a PDF to Cloudflare R2 and returns the internal object key."""
-        object_key = f"ncerts/{file_name}"
+        object_key = build_storage_key(file_name=file_name, folder=folder)
         
         self.s3.put_object(
             Bucket=self.bucket_name,
